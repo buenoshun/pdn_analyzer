@@ -2,8 +2,5 @@
 power distribution network analyzer
 Created by Istvan Nagy
 
-This app lets us model a digital board power fail in frequency domain.
-The model includes a lumped or S-parameter based VRM model, liumped capacitor bank models and the load ASIC (as a current source).
-It displays target impedance, PDN impedance profile, and rogue wave amplitudes.
-Rogue waves are computed in two ways, with MTT and with a true linear RPT algorithm.
-We can also simulate capacitor mounting inductances using the built-in 3D Quasi statis field solver.
+This Windows-11 GUI app lets us model a digital board power fail in frequency domain. It does not include PCB location, but rather it is more of a pre-layout tool to help us determine what components to put into our motherboard schematic. The model includes a selectable lumped or S-parameter based VRM model, lumped capacitor bank models and the load ASIC (as a current source). It displays target impedance (calculated from load transient data and Fourier estimation), PDN impedance profile, and rogue wave amplitudes. Rogue waves are computed in two ways, with MTT and with a true linear RPT algorithm. We can also simulate capacitor mounting inductances using the built-in 3D Quasi statis field solver. Automatic capacitor quantity optimization is also supported. Internally basic RUST software, with spice-like circuit engine and a field solver for the capacitors. The VRM S-par model should be obtained through measuring a VRM eval board, then smoothing and limiting it in SparCommander, then exporting it.
+This took me 2 hours with Google AI Studio Gemini. The sources are in the format of a Windows PowerShell ps1 script that generates RUST language code and compiles it in command line. A binary EXE is included here, that does not require installation, just unzip and double click to run.
