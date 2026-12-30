@@ -152,6 +152,7 @@ pub struct PdnParams {
     pub rise_time_us: f64,
     pub direct_z_target_ohms: f64,
     pub direct_fmax_mhz: f64,
+    pub asic_pwr_pins: usize,
 }
 
 impl PdnParams {
@@ -178,6 +179,7 @@ impl PdnParams {
             rise_time_us: 0.25,
             direct_z_target_ohms: (20.0 / 1000.0) / (100.0 * 0.63),
             direct_fmax_mhz: 2.0,
+            asic_pwr_pins: 250,
         }
     }
 
@@ -471,6 +473,8 @@ pub struct SimulationResult {
     pub total_cap_farads: f64,
     pub total_bulk_cap_farads: f64,
     pub total_mlcc_cap_farads: f64,
+    pub total_bulk_qty: usize,
+    pub total_mlcc_qty: usize,
 }
 
 pub fn build_log_freqs() -> Vec<f64> {
@@ -492,13 +496,17 @@ pub fn solve_pdn_ac(
 
     let mut total_bulk_cap_farads = 0.0_f64;
     let mut total_mlcc_cap_farads = 0.0_f64;
+    let mut total_bulk_qty = 0usize;
+    let mut total_mlcc_qty = 0usize;
     for b in &params.banks {
         if b.qty > 0 {
             let bank_c = b.c_farads * (b.qty as f64);
             if b.is_bulk {
                 total_bulk_cap_farads += bank_c;
+                total_bulk_qty += b.qty;
             } else {
                 total_mlcc_cap_farads += bank_c;
+                total_mlcc_qty += b.qty;
             }
         }
     }
@@ -594,6 +602,8 @@ pub fn solve_pdn_ac(
         total_cap_farads,
         total_bulk_cap_farads,
         total_mlcc_cap_farads,
+        total_bulk_qty,
+        total_mlcc_qty,
     }
 }
 
@@ -1028,7 +1038,7 @@ pub fn compute_rogue_waves(
 '@ | Set-Content -Path (Join-Path $SrcDir "rogue.rs") -Encoding ASCII
 
 # -----------------------------------------------------------------------------
-# 7. src/opt.rs (Differential Evolution + Coordinate Search on per-bank Qty)
+# 7. src/opt.rs (DE + Pairwise Polish: sum(MLCC) == ASIC Power Pins; Bulk free)
 # -----------------------------------------------------------------------------
 @'
 use crate::model::PdnParams;
@@ -1038,7 +1048,6 @@ use crate::spar::VrmS2pModel;
 use rayon::prelude::*;
 
 const MAX_BULK_PER_BANK: usize = 500;
-const MAX_MLCC_PER_BANK: usize = 5000;
 
 pub struct OptimizationResult {
     pub best_qtys: Vec<usize>,
@@ -1067,13 +1076,43 @@ impl Rng64 {
     }
 }
 
-fn clamp_qtys(raw: &[f64]) -> Vec<usize> {
+/// Bulk banks (0..2) are unconstrained (0..=500) and independent of chip pin count.
+/// MLCC banks (2..8) are apportioned so their exact sum == asic_pwr_pins.
+fn project_qtys(raw: &[f64], asic_pwr_pins: usize) -> Vec<usize> {
     let mut q = vec![0usize; 8];
     for i in 0..2 {
         q[i] = raw[i].round().clamp(0.0, MAX_BULK_PER_BANK as f64) as usize;
     }
-    for i in 2..8 {
-        q[i] = raw[i].round().clamp(0.0, MAX_MLCC_PER_BANK as f64) as usize;
+
+    if asic_pwr_pins == 0 {
+        return q;
+    }
+
+    let weights: Vec<f64> = raw[2..8].iter().map(|&v| v.max(0.0)).collect();
+    let sum_w: f64 = weights.iter().sum();
+
+    if sum_w <= 1e-12 {
+        let each = asic_pwr_pins / 6;
+        let rem = asic_pwr_pins - each * 6;
+        for i in 0..6 {
+            q[2 + i] = each + if i < rem { 1 } else { 0 };
+        }
+    } else {
+        let scale = (asic_pwr_pins as f64) / sum_w;
+        let mut rem = asic_pwr_pins;
+        let mut fracs: Vec<(usize, f64)> = Vec::with_capacity(6);
+        for i in 0..6 {
+            let exact = weights[i] * scale;
+            let fl = exact.floor();
+            let val = (fl as usize).min(rem);
+            q[2 + i] = val;
+            rem = rem.saturating_sub(val);
+            fracs.push((i, exact - fl));
+        }
+        fracs.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
+        for (idx, _) in fracs.into_iter().take(rem) {
+            q[2 + idx] += 1;
+        }
     }
     q
 }
@@ -1114,9 +1153,9 @@ fn score_candidate(
 
     loss -= sim.combined_flatness;
 
+    // Gentle penalty on bulk count (MLCC total is already fixed == asic_pwr_pins)
     let total_bulk = qtys[0] + qtys[1];
-    let total_mlcc: usize = qtys[2..8].iter().sum();
-    loss += 0.05 * total_bulk as f64 + 0.004 * total_mlcc as f64;
+    loss += 0.05 * total_bulk as f64;
 
     loss
 }
@@ -1126,8 +1165,9 @@ pub fn optimize_quantities(
     vrm_s2p: Option<&VrmS2pModel>,
 ) -> OptimizationResult {
     let freqs = build_log_freqs();
-    let pop_size = 48usize;
-    let generations = 120usize;
+    let pop_size = 52usize;
+    let generations = 130usize;
+    let target_mlcc = base_params.asic_pwr_pins;
     let mut rng = Rng64(0x9E37_79B9_7F4A_7C15);
 
     let mut pop: Vec<[f64; 8]> = Vec::with_capacity(pop_size);
@@ -1137,15 +1177,17 @@ pub fn optimize_quantities(
     }
     pop.push(seed0);
 
-    pop.push([20.0, 0.0, 10.0, 50.0, 100.0, 100.0, 100.0, 50.0]);
-    pop.push([12.0, 8.0, 20.0, 40.0, 60.0, 80.0, 80.0, 40.0]);
+    let m_unit = (target_mlcc as f64).max(1.0);
+    pop.push([16.0, 0.0, 0.10 * m_unit, 0.15 * m_unit, 0.25 * m_unit, 0.25 * m_unit, 0.15 * m_unit, 0.10 * m_unit]);
+    pop.push([10.0, 8.0, 0.05 * m_unit, 0.15 * m_unit, 0.20 * m_unit, 0.25 * m_unit, 0.20 * m_unit, 0.15 * m_unit]);
+    pop.push([20.0, 0.0, 0.20 * m_unit, 0.20 * m_unit, 0.20 * m_unit, 0.20 * m_unit, 0.10 * m_unit, 0.10 * m_unit]);
 
     while pop.len() < pop_size {
         let mut ind = [0.0; 8];
         ind[0] = rng.next_f64() * 60.0;
         ind[1] = rng.next_f64() * 60.0;
         for i in 2..8 {
-            ind[i] = rng.next_f64() * 400.0;
+            ind[i] = rng.next_f64() * m_unit;
         }
         pop.push(ind);
     }
@@ -1153,7 +1195,7 @@ pub fn optimize_quantities(
     let mut fitness: Vec<f64> = pop
         .par_iter()
         .map(|ind| {
-            let q = clamp_qtys(ind);
+            let q = project_qtys(ind, target_mlcc);
             score_candidate(&q, base_params, vrm_s2p, &freqs)
         })
         .collect();
@@ -1185,7 +1227,7 @@ pub fn optimize_quantities(
                     let ub = if j < 2 {
                         MAX_BULK_PER_BANK as f64
                     } else {
-                        MAX_MLCC_PER_BANK as f64
+                        m_unit * 2.0
                     };
                     trial[j] = v.clamp(0.0, ub);
                 }
@@ -1196,7 +1238,7 @@ pub fn optimize_quantities(
         let trial_fit: Vec<f64> = trials
             .par_iter()
             .map(|ind| {
-                let q = clamp_qtys(ind);
+                let q = project_qtys(ind, target_mlcc);
                 score_candidate(&q, base_params, vrm_s2p, &freqs)
             })
             .collect();
@@ -1215,19 +1257,20 @@ pub fn optimize_quantities(
         .min_by(|a, b| a.1.partial_cmp(b.1).unwrap_or(std::cmp::Ordering::Equal))
         .unwrap();
 
-    let mut best_qtys = clamp_qtys(&pop[best_idx]);
+    let mut best_qtys = project_qtys(&pop[best_idx], target_mlcc);
     let mut best_score = score_candidate(&best_qtys, base_params, vrm_s2p, &freqs);
 
+    // Local integer polish: bulk banks vary freely; MLCC banks swap pairwise to keep sum == target_mlcc
     for _pass in 0..3 {
         let mut improved = false;
-        for idx in 0..8 {
-            let max_v = if idx < 2 { MAX_BULK_PER_BANK } else { MAX_MLCC_PER_BANK };
+
+        for idx in 0..2 {
             for &step in &[1isize, -1, 5, -5] {
-                let mut cand = best_qtys.clone();
-                let nv = cand[idx] as isize + step;
-                if nv < 0 || nv as usize > max_v {
+                let nv = best_qtys[idx] as isize + step;
+                if nv < 0 || nv as usize > MAX_BULK_PER_BANK {
                     continue;
                 }
+                let mut cand = best_qtys.clone();
                 cand[idx] = nv as usize;
                 let s = score_candidate(&cand, base_params, vrm_s2p, &freqs);
                 if s < best_score {
@@ -1237,6 +1280,29 @@ pub fn optimize_quantities(
                 }
             }
         }
+
+        for idx in 2..8 {
+            for partner in 2..8 {
+                if idx == partner {
+                    continue;
+                }
+                for &step in &[1usize, 5, 20] {
+                    if best_qtys[partner] < step {
+                        continue;
+                    }
+                    let mut cand = best_qtys.clone();
+                    cand[idx] += step;
+                    cand[partner] -= step;
+                    let s = score_candidate(&cand, base_params, vrm_s2p, &freqs);
+                    if s < best_score {
+                        best_score = s;
+                        best_qtys = cand;
+                        improved = true;
+                    }
+                }
+            }
+        }
+
         if !improved {
             break;
         }
@@ -1269,7 +1335,7 @@ use num_complex::Complex64;
 use rayon::prelude::*;
 use std::time::Instant;
 
-pub const TOL_FRAC: f64 = 0.20; // +/-20% on C and ESR
+pub const TOL_FRAC: f64 = 0.20;
 
 #[derive(Clone)]
 pub struct ToleranceResult {
@@ -1329,12 +1395,10 @@ pub fn run_tolerance_analysis(
         };
     }
 
-    // +/-20% on Capacitance and ESR for every active bank (ESL and Lmount held fixed)
     let mut combos: Vec<Vec<(f64, f64)>> = Vec::new();
     let mut rng = Rng64(0xA5A5_5A5A_1357_2468);
 
     if m <= 5 {
-        // Exact full factorial of all 2^(2*m) extreme boundary corners
         let total_corners = 1usize << (2 * m);
         combos.reserve(total_corners);
         for mask in 0..total_corners {
@@ -1347,9 +1411,6 @@ pub fn run_tolerance_analysis(
             combos.push(row);
         }
     } else {
-        // For 6..8 active banks:
-        // 1) All 2^m C-corners with {all lo ESR, all hi ESR, alternating +/- ESR}
-        // 2) 2048 discrete 2N boundary corners {lo, hi}^(2*m) (mixed C+/ESR- & C-/ESR+)
         let c_corners = 1usize << m;
         combos.reserve(4 * c_corners + 2048);
         for mask in 0..c_corners {
@@ -1427,12 +1488,16 @@ pub fn run_tolerance_analysis(
         base_params.banks.iter().filter(|b| b.qty > 0).collect();
     let mut total_bulk_min = 0.0_f64;
     let mut total_mlcc_min = 0.0_f64;
+    let mut total_bulk_qty = 0usize;
+    let mut total_mlcc_qty = 0usize;
     for b in &active_banks {
         let c_min = (b.c_farads * lo) * (b.qty as f64);
         if b.is_bulk {
             total_bulk_min += c_min;
+            total_bulk_qty += b.qty;
         } else {
             total_mlcc_min += c_min;
+            total_mlcc_qty += b.qty;
         }
     }
     for w in active_banks.windows(2) {
@@ -1468,6 +1533,8 @@ pub fn run_tolerance_analysis(
         total_cap_farads: total_bulk_min + total_mlcc_min,
         total_bulk_cap_farads: total_bulk_min,
         total_mlcc_cap_farads: total_mlcc_min,
+        total_bulk_qty,
+        total_mlcc_qty,
     };
 
     let contour_rogue = compute_rogue_waves(
@@ -1868,15 +1935,12 @@ pub struct DeratingResult {
 }
 
 pub fn compute_derating(cfg: &DeratingConfig) -> DeratingResult {
-    // Matches Excel sheet formulas:
-    // T2: X5R->85, X7R->125, TANT->105, POLY->105
     let t2_c = match cfg.cap_type {
         CapDielectric::X5R => 85.0,
         CapDielectric::X7R => 125.0,
         CapDielectric::Tant | CapDielectric::Poly => 105.0,
     };
 
-    // Capsize: 0201=0.5, 0402=1, 0603=2, 0805=4, 1206=8, + 20 if TANT or POLY
     let type_offset = match cfg.cap_type {
         CapDielectric::Tant | CapDielectric::Poly => 20.0,
         CapDielectric::X5R | CapDielectric::X7R => 0.0,
@@ -1887,7 +1951,6 @@ pub fn compute_derating(cfg: &DeratingConfig) -> DeratingResult {
     let v_rail = cfg.v_rail.max(0.0);
     let add_derate = cfg.add_derating_pct.clamp(1.0, 100.0) / 100.0;
 
-    // R = (F/100)*D*(1 - (1 - 0.7)*IF(T_board < (T2 - 40), 0, (T_board - (T2 - 40))/40))
     let knee_temp = t2_c - 40.0;
     let temp_term = if cfg.board_temp_c < knee_temp {
         0.0
@@ -1898,8 +1961,6 @@ pub fn compute_derating(cfg: &DeratingConfig) -> DeratingResult {
     let stress_pct = 100.0 * v_rail / derated_v_rating;
     let pass_voltage = v_rail <= derated_v_rating;
 
-    // T = (1 - (1 - ((1/550) * ((1 / (B / (I*I)))^0.2) * T2)) * (E / D)) * B
-    // where B is nominal capacitance in uF
     let c_uf = (cfg.nominal_c_farads * 1e6).max(1e-6);
     let density = (c_uf / (capsize * capsize)).max(1e-9);
     let inner = (1.0 / 550.0) * (1.0 / density).powf(0.2) * t2_c;
@@ -2164,6 +2225,7 @@ pub struct PdnApp {
     rise_time_str: String,
     direct_z_str: String,
     direct_fmax_str: String,
+    asic_pwr_pins_str: String,
 
     vrm_s2p: Option<VrmS2pModel>,
     status_msg: String,
@@ -2199,6 +2261,7 @@ impl PdnApp {
             rise_time_str: format!("{}", params.rise_time_us),
             direct_z_str: format!("{:.6}", params.direct_z_target_ohms),
             direct_fmax_str: format!("{}", params.direct_fmax_mhz),
+            asic_pwr_pins_str: format!("{}", params.asic_pwr_pins),
             params,
             theme_choice: ThemeChoice::AutoWin11,
             win11_is_light,
@@ -2276,6 +2339,11 @@ impl PdnApp {
         self.params.rise_time_us = parse_eng_value(&self.rise_time_str)?.max(1e-6);
         self.params.direct_z_target_ohms = parse_eng_value(&self.direct_z_str)?.max(1e-9);
         self.params.direct_fmax_mhz = parse_eng_value(&self.direct_fmax_str)?.max(1e-4);
+        self.params.asic_pwr_pins = self
+            .asic_pwr_pins_str
+            .trim()
+            .parse::<usize>()
+            .map_err(|_| "Invalid ASIC Pwr Pins count".to_string())?;
         Ok(())
     }
 
@@ -2367,7 +2435,10 @@ impl PdnApp {
         let s2p_clone = self.vrm_s2p.clone();
         let (tx, rx) = mpsc::channel();
         self.opt_rx = Some(rx);
-        self.status_msg = "Optimizing capacitor bank quantities...".to_string();
+        self.status_msg = format!(
+            "Optimizing quantities (matching {} ASIC power pins for MLCCs)...",
+            params_clone.asic_pwr_pins
+        );
 
         std::thread::spawn(move || {
             let res = optimize_quantities(&params_clone, s2p_clone.as_ref());
@@ -2442,9 +2513,14 @@ impl PdnApp {
                     self.params.banks[i].qty = q;
                     self.bank_strs[i].qty = q.to_string();
                 }
+                let bulk_sum: usize = res.best_qtys[0..2].iter().sum();
+                let mlcc_sum: usize = res.best_qtys[2..8].iter().sum();
                 self.sim = Some(res.best_sim);
                 self.rogue = None;
-                self.status_msg = "Optimization finished. Updated quantities; Original vs Optimized plotted.".to_string();
+                self.status_msg = format!(
+                    "Optimization finished: Bulk={}, MLCC={} (matched {} ASIC pins).",
+                    bulk_sum, mlcc_sum, self.params.asic_pwr_pins
+                );
             }
         }
 
@@ -2583,7 +2659,7 @@ impl PdnApp {
         }
 
         let xa = col_x(10);
-        let bga_rect = Rect::from_center_size(Pos2::new(xa, y_rail + 41.0), Vec2::new(70.0, 62.0));
+        let bga_rect = Rect::from_center_size(Pos2::new(xa, y_rail + 41.0), Vec2::new(72.0, 62.0));
         let sub_color = if pal.is_light {
             Color32::from_rgb(28, 95, 65)
         } else {
@@ -2592,13 +2668,13 @@ impl PdnApp {
         p.rect_filled(bga_rect, 4.0, sub_color);
         p.rect_stroke(bga_rect, 4.0, Stroke::new(1.5, pal.wire));
 
-        let die_rect = Rect::from_center_size(bga_rect.center(), Vec2::new(38.0, 34.0));
+        let die_rect = Rect::from_center_size(bga_rect.center(), Vec2::new(46.0, 38.0));
         p.rect_filled(die_rect, 2.0, Color32::from_rgb(45, 50, 58));
         p.rect_stroke(die_rect, 2.0, Stroke::new(1.0, Color32::from_rgb(175, 185, 195)));
 
         p.circle_filled(Pos2::new(bga_rect.left() + 7.0, bga_rect.top() + 7.0), 2.5, Color32::from_rgb(235, 200, 70));
         for bx in 0..7 {
-            let ball_x = bga_rect.left() + 8.0 + bx as f32 * 9.0;
+            let ball_x = bga_rect.left() + 9.0 + bx as f32 * 9.0;
             p.circle_filled(Pos2::new(ball_x, bga_rect.bottom() + 4.0), 2.2, Color32::from_rgb(195, 200, 210));
         }
 
@@ -2607,11 +2683,16 @@ impl PdnApp {
         p.line_segment([Pos2::new(bga_rect.center().x, bga_rect.bottom() + 6.0), Pos2::new(bga_rect.center().x, y_gnd)], wire_stroke);
         draw_gnd(&p, Pos2::new(bga_rect.center().x, y_gnd), wire_stroke);
 
+        let pins_disp = self
+            .asic_pwr_pins_str
+            .trim()
+            .parse::<usize>()
+            .unwrap_or(self.params.asic_pwr_pins);
         p.text(
             die_rect.center(),
             egui::Align2::CENTER_CENTER,
-            "ASIC\nBGA\n1A AC",
-            FontId::proportional(9.5),
+            format!("ASIC\n{} Pins\n1A AC", pins_disp),
+            FontId::proportional(9.0),
             Color32::from_rgb(240, 244, 248),
         );
     }
@@ -2705,6 +2786,10 @@ impl PdnApp {
                         ui.label("Fmax [MHz]:");
                         ui.add(egui::TextEdit::singleline(&mut self.direct_fmax_str).desired_width(52.0));
                     }
+
+                    draw_v_divider(ui, pal.divider, 20.0);
+                    ui.label(RichText::new("ASIC Pwr Pins (MLCC Opt Target):").strong().color(pal.accent));
+                    ui.add(egui::TextEdit::singleline(&mut self.asic_pwr_pins_str).desired_width(56.0));
                 });
 
                 draw_h_divider(ui, pal.divider);
@@ -2788,6 +2873,14 @@ impl PdnApp {
                                     format_si(sim.total_mlcc_cap_farads)
                                 ))
                                 .strong(),
+                            );
+                            row(
+                                ui,
+                                RichText::new(format!(
+                                    "Total Caps: Bulk {} | MLCC {} (ASIC Pins: {})",
+                                    sim.total_bulk_qty, sim.total_mlcc_qty, self.params.asic_pwr_pins
+                                ))
+                                .color(pal.text_muted),
                             );
                             row(
                                 ui,
@@ -3428,7 +3521,7 @@ impl PdnApp {
                                     }
 
                                     ui.add_space(6.0);
-                                    let est = &self.lmount_popup.last_est;
+                                    let est = self.lmount_popup.last_est.clone();
                                     egui::Frame::group(ui.style())
                                         .fill(pal.bg_app)
                                         .stroke(Stroke::new(1.2, pal.divider))
@@ -3959,4 +4052,3 @@ try {
 finally {
     Pop-Location
 }
-
