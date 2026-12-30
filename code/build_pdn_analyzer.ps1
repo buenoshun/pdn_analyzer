@@ -1,3 +1,6 @@
+# PDN analyzer GUI v1.0
+# Copyright (c) 2026 Istvan Nagy. Licensed under MIT.
+
 $ErrorActionPreference = "Stop"
 
 $ProjectDir = Join-Path $PSScriptRoot "pdn_analyzer"
@@ -436,7 +439,7 @@ fn to_complex(a: f64, b: f64, fmt: SParamFormat) -> Complex64 {
 '@ | Set-Content -Path (Join-Path $SrcDir "spar.rs") -Encoding ASCII
 
 # -----------------------------------------------------------------------------
-# 5. src/solver.rs (1024-pt log MNA AC solver, Max Q, Flatness, Margins)
+# 5. src/solver.rs (1024-pt log MNA AC solver, Total C, Max Q, Flatness, Margins)
 # -----------------------------------------------------------------------------
 @'
 use crate::model::{PdnParams, VrmMode};
@@ -465,6 +468,9 @@ pub struct SimulationResult {
     pub int_zdev_rel: f64,
     pub int_pr_pk: f64,
     pub int_sr_pk: f64,
+    pub total_cap_farads: f64,
+    pub total_bulk_cap_farads: f64,
+    pub total_mlcc_cap_farads: f64,
 }
 
 pub fn build_log_freqs() -> Vec<f64> {
@@ -483,6 +489,20 @@ pub fn solve_pdn_ac(
     let y_plane = Complex64::new(1.0 / params.plane_dcr_ohms.max(1e-12), 0.0);
     let mut z_pdn = Vec::with_capacity(freqs_hz.len());
     let mut z_mag = Vec::with_capacity(freqs_hz.len());
+
+    let mut total_bulk_cap_farads = 0.0_f64;
+    let mut total_mlcc_cap_farads = 0.0_f64;
+    for b in &params.banks {
+        if b.qty > 0 {
+            let bank_c = b.c_farads * (b.qty as f64);
+            if b.is_bulk {
+                total_bulk_cap_farads += bank_c;
+            } else {
+                total_mlcc_cap_farads += bank_c;
+            }
+        }
+    }
+    let total_cap_farads = total_bulk_cap_farads + total_mlcc_cap_farads;
 
     let active_banks: Vec<(f64, f64, f64)> = params
         .banks
@@ -546,21 +566,8 @@ pub fn solve_pdn_ac(
     let z_target_val = params.effective_z_target();
     let fmax_hz = params.effective_fmax_hz();
 
-    let mut z_margin_min_ohms = f64::INFINITY;
-    let mut z_margin_freq_hz = freqs_hz[0];
-    for (&f, &zm) in freqs_hz.iter().zip(z_mag.iter()) {
-        if f <= fmax_hz * 1.002 {
-            let margin = z_target_val - zm;
-            if margin < z_margin_min_ohms {
-                z_margin_min_ohms = margin;
-                z_margin_freq_hz = f;
-            }
-        }
-    }
-    if !z_margin_min_ohms.is_finite() {
-        z_margin_min_ohms = z_target_val - z_mag[0];
-    }
-    let pass_z = z_margin_min_ohms >= 0.0;
+    let (z_margin_min_ohms, z_margin_freq_hz, pass_z) =
+        compute_z_margins(freqs_hz, &z_mag, z_target_val, fmax_hz);
 
     let (max_q, bank_q_pairs) = compute_max_q(params);
     let pass_q = max_q <= 2.5;
@@ -584,7 +591,34 @@ pub fn solve_pdn_ac(
         int_zdev_rel,
         int_pr_pk,
         int_sr_pk,
+        total_cap_farads,
+        total_bulk_cap_farads,
+        total_mlcc_cap_farads,
     }
+}
+
+pub fn compute_z_margins(
+    freqs_hz: &[f64],
+    z_mag: &[f64],
+    z_target_val: f64,
+    fmax_hz: f64,
+) -> (f64, f64, bool) {
+    let mut z_margin_min_ohms = f64::INFINITY;
+    let mut z_margin_freq_hz = freqs_hz[0];
+    for (&f, &zm) in freqs_hz.iter().zip(z_mag.iter()) {
+        if f <= fmax_hz * 1.002 {
+            let margin = z_target_val - zm;
+            if margin < z_margin_min_ohms {
+                z_margin_min_ohms = margin;
+                z_margin_freq_hz = f;
+            }
+        }
+    }
+    if !z_margin_min_ohms.is_finite() {
+        z_margin_min_ohms = z_target_val - z_mag[0];
+    }
+    let pass_z = z_margin_min_ohms >= 0.0;
+    (z_margin_min_ohms, z_margin_freq_hz, pass_z)
 }
 
 fn compute_max_q(params: &PdnParams) -> (f64, Vec<(String, f64)>) {
@@ -627,7 +661,7 @@ fn runavg_centered(data: &[f64], width: usize) -> Vec<f64> {
     out
 }
 
-fn compute_flatness(
+pub fn compute_flatness(
     freqs_hz: &[f64],
     z_pdn: &[Complex64],
     z_mag: &[f64],
@@ -1222,7 +1256,239 @@ pub fn optimize_quantities(
 '@ | Set-Content -Path (Join-Path $SrcDir "opt.rs") -Encoding ASCII
 
 # -----------------------------------------------------------------------------
-# 8. src/lmount.rs (3D Quasi-Static PEEC Partial Inductance Matrix Solver)
+# 8. src/tolerance.rs (+/-20% C & ESR Boundary-Corner Tolerance Contour)
+# -----------------------------------------------------------------------------
+@'
+use crate::model::PdnParams;
+use crate::rogue::{compute_rogue_waves, RogueWaveResult};
+use crate::solver::{
+    build_log_freqs, compute_flatness, compute_z_margins, solve_pdn_ac, SimulationResult,
+};
+use crate::spar::VrmS2pModel;
+use num_complex::Complex64;
+use rayon::prelude::*;
+use std::time::Instant;
+
+pub const TOL_FRAC: f64 = 0.20; // +/-20% on C and ESR
+
+#[derive(Clone)]
+pub struct ToleranceResult {
+    pub contour_sim: SimulationResult,
+    pub contour_rogue: RogueWaveResult,
+    pub sample_curves: Vec<Vec<f64>>,
+    pub num_combinations: usize,
+    pub active_bank_count: usize,
+    pub elapsed_secs: f64,
+}
+
+#[derive(Clone, Copy)]
+struct Rng64(u64);
+impl Rng64 {
+    fn next_u64(&mut self) -> u64 {
+        let mut x = self.0;
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        self.0 = x;
+        x
+    }
+    fn next_bit(&mut self) -> bool {
+        (self.next_u64() & 1) == 1
+    }
+}
+
+pub fn run_tolerance_analysis(
+    base_params: &PdnParams,
+    vrm_s2p: Option<&VrmS2pModel>,
+) -> ToleranceResult {
+    let t0 = Instant::now();
+    let freqs = build_log_freqs();
+    let n_freq = freqs.len();
+    let lo = 1.0 - TOL_FRAC;
+    let hi = 1.0 + TOL_FRAC;
+
+    let active_indices: Vec<usize> = base_params
+        .banks
+        .iter()
+        .enumerate()
+        .filter(|(_, b)| b.qty > 0)
+        .map(|(idx, _)| idx)
+        .collect();
+    let m = active_indices.len();
+
+    if m == 0 {
+        let sim = solve_pdn_ac(base_params, vrm_s2p, &freqs);
+        let rw = compute_rogue_waves(&sim, base_params.load_step_a, base_params.spec_max_wf_volts());
+        return ToleranceResult {
+            contour_sim: sim,
+            contour_rogue: rw,
+            sample_curves: Vec::new(),
+            num_combinations: 1,
+            active_bank_count: 0,
+            elapsed_secs: t0.elapsed().as_secs_f64(),
+        };
+    }
+
+    // +/-20% on Capacitance and ESR for every active bank (ESL and Lmount held fixed)
+    let mut combos: Vec<Vec<(f64, f64)>> = Vec::new();
+    let mut rng = Rng64(0xA5A5_5A5A_1357_2468);
+
+    if m <= 5 {
+        // Exact full factorial of all 2^(2*m) extreme boundary corners
+        let total_corners = 1usize << (2 * m);
+        combos.reserve(total_corners);
+        for mask in 0..total_corners {
+            let mut row = Vec::with_capacity(m);
+            for k in 0..m {
+                let c_scale = if (mask & (1usize << (2 * k))) != 0 { hi } else { lo };
+                let r_scale = if (mask & (1usize << (2 * k + 1))) != 0 { hi } else { lo };
+                row.push((c_scale, r_scale));
+            }
+            combos.push(row);
+        }
+    } else {
+        // For 6..8 active banks:
+        // 1) All 2^m C-corners with {all lo ESR, all hi ESR, alternating +/- ESR}
+        // 2) 2048 discrete 2N boundary corners {lo, hi}^(2*m) (mixed C+/ESR- & C-/ESR+)
+        let c_corners = 1usize << m;
+        combos.reserve(4 * c_corners + 2048);
+        for mask in 0..c_corners {
+            for r_mode in 0..4 {
+                let mut row = Vec::with_capacity(m);
+                for k in 0..m {
+                    let c_scale = if (mask & (1usize << k)) != 0 { hi } else { lo };
+                    let r_scale = match r_mode {
+                        0 => lo,
+                        1 => hi,
+                        2 => if k % 2 == 0 { lo } else { hi },
+                        _ => if k % 2 == 0 { hi } else { lo },
+                    };
+                    row.push((c_scale, r_scale));
+                }
+                combos.push(row);
+            }
+        }
+        for _ in 0..2048 {
+            let mut row = Vec::with_capacity(m);
+            for _ in 0..m {
+                let c_scale = if rng.next_bit() { hi } else { lo };
+                let r_scale = if rng.next_bit() { hi } else { lo };
+                row.push((c_scale, r_scale));
+            }
+            combos.push(row);
+        }
+    }
+
+    let num_combinations = combos.len();
+
+    let results: Vec<(Vec<Complex64>, Vec<f64>)> = combos
+        .par_iter()
+        .map(|scales| {
+            let mut p = base_params.clone();
+            for (&bank_idx, &(cs, rs)) in active_indices.iter().zip(scales.iter()) {
+                p.banks[bank_idx].c_farads *= cs;
+                p.banks[bank_idx].esr_ohms *= rs;
+            }
+            let s = solve_pdn_ac(&p, vrm_s2p, &freqs);
+            (s.z_pdn, s.z_mag)
+        })
+        .collect();
+
+    let mut tol_mag = vec![0.0_f64; n_freq];
+    let mut tol_pdn = vec![Complex64::new(0.0, 0.0); n_freq];
+
+    for (z_c, z_m) in &results {
+        for i in 0..n_freq {
+            if z_m[i] > tol_mag[i] {
+                tol_mag[i] = z_m[i];
+                tol_pdn[i] = z_c[i];
+            }
+        }
+    }
+
+    let max_samples = 80usize;
+    let stride = (results.len() / max_samples).max(1);
+    let sample_curves: Vec<Vec<f64>> = results
+        .iter()
+        .step_by(stride)
+        .take(max_samples)
+        .map(|(_, m_vec)| m_vec.clone())
+        .collect();
+
+    let z_target_val = base_params.effective_z_target();
+    let fmax_hz = base_params.effective_fmax_hz();
+    let (z_margin_min_ohms, z_margin_freq_hz, pass_z) =
+        compute_z_margins(&freqs, &tol_mag, z_target_val, fmax_hz);
+    let (combined_flatness, int_zdev_rel, int_pr_pk, int_sr_pk) =
+        compute_flatness(&freqs, &tol_pdn, &tol_mag, fmax_hz);
+
+    let mut worst_q = 0.0_f64;
+    let active_banks: Vec<&crate::model::CapBank> =
+        base_params.banks.iter().filter(|b| b.qty > 0).collect();
+    let mut total_bulk_min = 0.0_f64;
+    let mut total_mlcc_min = 0.0_f64;
+    for b in &active_banks {
+        let c_min = (b.c_farads * lo) * (b.qty as f64);
+        if b.is_bulk {
+            total_bulk_min += c_min;
+        } else {
+            total_mlcc_min += c_min;
+        }
+    }
+    for w in active_banks.windows(2) {
+        let b1 = w[0];
+        let b2 = w[1];
+        let n1 = b1.qty as f64;
+        let n2 = b2.qty as f64;
+        let l1 = (b1.esl_henries + b1.lmount_henries) / n1;
+        let c2_min = (b2.c_farads * lo) * n2;
+        let r_sum_min = ((b1.esr_ohms * lo) / n1 + (b2.esr_ohms * lo) / n2).max(1e-12);
+        let q = (l1 / c2_min.max(1e-18)).sqrt() / r_sum_min;
+        if q > worst_q {
+            worst_q = q;
+        }
+    }
+
+    let contour_sim = SimulationResult {
+        freqs_hz: freqs,
+        z_pdn: tol_pdn,
+        z_mag: tol_mag,
+        z_target_val,
+        fmax_hz,
+        z_margin_min_ohms,
+        z_margin_freq_hz,
+        pass_z,
+        max_q: worst_q,
+        pass_q: worst_q <= 2.5,
+        bank_q_pairs: Vec::new(),
+        combined_flatness,
+        int_zdev_rel,
+        int_pr_pk,
+        int_sr_pk,
+        total_cap_farads: total_bulk_min + total_mlcc_min,
+        total_bulk_cap_farads: total_bulk_min,
+        total_mlcc_cap_farads: total_mlcc_min,
+    };
+
+    let contour_rogue = compute_rogue_waves(
+        &contour_sim,
+        base_params.load_step_a,
+        base_params.spec_max_wf_volts(),
+    );
+
+    ToleranceResult {
+        contour_sim,
+        contour_rogue,
+        sample_curves,
+        num_combinations,
+        active_bank_count: m,
+        elapsed_secs: t0.elapsed().as_secs_f64(),
+    }
+}
+'@ | Set-Content -Path (Join-Path $SrcDir "tolerance.rs") -Encoding ASCII
+
+# -----------------------------------------------------------------------------
+# 9. src/lmount.rs (3D Quasi-Static PEEC Partial Inductance Matrix Solver)
 # -----------------------------------------------------------------------------
 @'
 use std::f64::consts::PI;
@@ -1509,9 +1775,155 @@ pub fn estimate_lmount(cfg: &LmountConfig) -> LmountEstimate {
 '@ | Set-Content -Path (Join-Path $SrcDir "lmount.rs") -Encoding ASCII
 
 # -----------------------------------------------------------------------------
-# 9. src/ui.rs (Full Clean UI + Screen-Constrained Lmount Estimator Popup)
+# 10. src/derating.rs (DC Bias & Temperature Derating from User's Curve-Fit Sheet)
 # -----------------------------------------------------------------------------
 @'
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum CapDielectric {
+    X5R,
+    X7R,
+    Tant,
+    Poly,
+}
+
+impl CapDielectric {
+    pub fn label(self) -> &'static str {
+        match self {
+            CapDielectric::X5R => "X5R",
+            CapDielectric::X7R => "X7R",
+            CapDielectric::Tant => "TANT",
+            CapDielectric::Poly => "POLY",
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum CapPackage {
+    S0201,
+    S0402,
+    S0603,
+    S0805,
+    S1206,
+    Bulk,
+}
+
+impl CapPackage {
+    pub fn label(self) -> &'static str {
+        match self {
+            CapPackage::S0201 => "0201",
+            CapPackage::S0402 => "0402",
+            CapPackage::S0603 => "0603",
+            CapPackage::S0805 => "0805",
+            CapPackage::S1206 => "1206",
+            CapPackage::Bulk => "Bulk",
+        }
+    }
+
+    pub fn size_factor(self) -> f64 {
+        match self {
+            CapPackage::S0201 => 0.5,
+            CapPackage::S0402 => 1.0,
+            CapPackage::S0603 => 2.0,
+            CapPackage::S0805 => 4.0,
+            CapPackage::S1206 => 8.0,
+            CapPackage::Bulk => 0.0,
+        }
+    }
+}
+
+#[derive(Clone)]
+pub struct DeratingConfig {
+    pub cap_type: CapDielectric,
+    pub package: CapPackage,
+    pub nominal_c_farads: f64,
+    pub v_rated: f64,
+    pub v_rail: f64,
+    pub board_temp_c: f64,
+    pub add_derating_pct: f64,
+}
+
+impl Default for DeratingConfig {
+    fn default() -> Self {
+        Self {
+            cap_type: CapDielectric::X7R,
+            package: CapPackage::S0603,
+            nominal_c_farads: 10e-6,
+            v_rated: 6.3,
+            v_rail: 1.8,
+            board_temp_c: 65.0,
+            add_derating_pct: 60.0,
+        }
+    }
+}
+
+#[derive(Clone)]
+pub struct DeratingResult {
+    pub t2_c: f64,
+    pub capsize: f64,
+    pub derated_v_rating: f64,
+    pub stress_pct: f64,
+    pub pass_voltage: bool,
+    pub derated_c_farads: f64,
+    pub retention_pct: f64,
+}
+
+pub fn compute_derating(cfg: &DeratingConfig) -> DeratingResult {
+    // Matches Excel sheet formulas:
+    // T2: X5R->85, X7R->125, TANT->105, POLY->105
+    let t2_c = match cfg.cap_type {
+        CapDielectric::X5R => 85.0,
+        CapDielectric::X7R => 125.0,
+        CapDielectric::Tant | CapDielectric::Poly => 105.0,
+    };
+
+    // Capsize: 0201=0.5, 0402=1, 0603=2, 0805=4, 1206=8, + 20 if TANT or POLY
+    let type_offset = match cfg.cap_type {
+        CapDielectric::Tant | CapDielectric::Poly => 20.0,
+        CapDielectric::X5R | CapDielectric::X7R => 0.0,
+    };
+    let capsize = (cfg.package.size_factor() + type_offset).max(0.5);
+
+    let v_rated = cfg.v_rated.max(0.1);
+    let v_rail = cfg.v_rail.max(0.0);
+    let add_derate = cfg.add_derating_pct.clamp(1.0, 100.0) / 100.0;
+
+    // R = (F/100)*D*(1 - (1 - 0.7)*IF(T_board < (T2 - 40), 0, (T_board - (T2 - 40))/40))
+    let knee_temp = t2_c - 40.0;
+    let temp_term = if cfg.board_temp_c < knee_temp {
+        0.0
+    } else {
+        (cfg.board_temp_c - knee_temp) / 40.0
+    };
+    let derated_v_rating = (add_derate * v_rated * (1.0 - 0.3 * temp_term)).max(0.01);
+    let stress_pct = 100.0 * v_rail / derated_v_rating;
+    let pass_voltage = v_rail <= derated_v_rating;
+
+    // T = (1 - (1 - ((1/550) * ((1 / (B / (I*I)))^0.2) * T2)) * (E / D)) * B
+    // where B is nominal capacitance in uF
+    let c_uf = (cfg.nominal_c_farads * 1e6).max(1e-6);
+    let density = (c_uf / (capsize * capsize)).max(1e-9);
+    let inner = (1.0 / 550.0) * (1.0 / density).powf(0.2) * t2_c;
+    let factor = (1.0 - (1.0 - inner) * (v_rail / v_rated)).clamp(0.05, 1.0);
+    let derated_c_farads = (c_uf * factor) * 1e-6;
+    let retention_pct = factor * 100.0;
+
+    DeratingResult {
+        t2_c,
+        capsize,
+        derated_v_rating,
+        stress_pct,
+        pass_voltage,
+        derated_c_farads,
+        retention_pct,
+    }
+}
+'@ | Set-Content -Path (Join-Path $SrcDir "derating.rs") -Encoding ASCII
+
+# -----------------------------------------------------------------------------
+# 11. src/ui.rs
+# -----------------------------------------------------------------------------
+@'
+use crate::derating::{compute_derating, CapDielectric, CapPackage, DeratingConfig, DeratingResult};
 use crate::lmount::{estimate_lmount, LmountConfig, LmountEstimate, ViaPattern};
 use crate::model::{
     format_freq_short, format_si, parse_eng_value, CapBankInputs, PdnParams, TargetMode,
@@ -1521,6 +1933,7 @@ use crate::opt::{optimize_quantities, OptimizationResult};
 use crate::rogue::{compute_rogue_waves, RogueWaveResult};
 use crate::solver::{build_log_freqs, solve_pdn_ac, SimulationResult, F_START_HZ, F_STOP_HZ};
 use crate::spar::VrmS2pModel;
+use crate::tolerance::{run_tolerance_analysis, ToleranceResult};
 use eframe::egui::{self, Color32, FontId, Pos2, Rect, RichText, Sense, Stroke, Vec2};
 use std::path::PathBuf;
 use std::sync::mpsc::{self, Receiver};
@@ -1557,6 +1970,8 @@ struct Palette {
     curve_pdn: Color32,
     curve_orig: Color32,
     curve_target: Color32,
+    curve_tol: Color32,
+    curve_tol_cloud: Color32,
     pass_color: Color32,
     fail_color: Color32,
 }
@@ -1581,6 +1996,8 @@ impl Palette {
                 curve_pdn: Color32::from_rgb(0, 82, 204),
                 curve_orig: Color32::from_rgb(210, 110, 0),
                 curve_target: Color32::from_rgb(210, 25, 25),
+                curve_tol: Color32::from_rgb(165, 30, 185),
+                curve_tol_cloud: Color32::from_rgba_unmultiplied(150, 90, 185, 45),
                 pass_color: Color32::from_rgb(10, 130, 45),
                 fail_color: Color32::from_rgb(195, 20, 20),
             }
@@ -1602,6 +2019,8 @@ impl Palette {
                 curve_pdn: Color32::from_rgb(75, 180, 255),
                 curve_orig: Color32::from_rgb(255, 175, 65),
                 curve_target: Color32::from_rgb(255, 85, 85),
+                curve_tol: Color32::from_rgb(230, 110, 255),
+                curve_tol_cloud: Color32::from_rgba_unmultiplied(195, 110, 235, 40),
                 pass_color: Color32::from_rgb(75, 215, 115),
                 fail_color: Color32::from_rgb(255, 90, 90),
             }
@@ -1680,6 +2099,57 @@ impl LmountPopupState {
     }
 }
 
+struct DeratingPopupState {
+    open: bool,
+    cfg: DeratingConfig,
+    nom_c_str: String,
+    v_rated_str: String,
+    v_rail_str: String,
+    board_temp_str: String,
+    add_derate_str: String,
+    target_bank_idx: usize,
+    last_res: DeratingResult,
+}
+
+impl Default for DeratingPopupState {
+    fn default() -> Self {
+        let cfg = DeratingConfig::default();
+        let last_res = compute_derating(&cfg);
+        Self {
+            open: false,
+            nom_c_str: format_si(cfg.nominal_c_farads),
+            v_rated_str: format!("{:.1}", cfg.v_rated),
+            v_rail_str: format!("{:.2}", cfg.v_rail),
+            board_temp_str: format!("{:.1}", cfg.board_temp_c),
+            add_derate_str: format!("{:.0}", cfg.add_derating_pct),
+            target_bank_idx: 2,
+            cfg,
+            last_res,
+        }
+    }
+}
+
+impl DeratingPopupState {
+    fn recompute(&mut self) {
+        if let Ok(v) = parse_eng_value(&self.nom_c_str) { self.cfg.nominal_c_farads = v.max(1e-15); }
+        if let Ok(v) = self.v_rated_str.trim().parse::<f64>() { self.cfg.v_rated = v.max(0.1); }
+        if let Ok(v) = self.v_rail_str.trim().parse::<f64>() { self.cfg.v_rail = v.max(0.0); }
+        if let Ok(v) = self.board_temp_str.trim().parse::<f64>() { self.cfg.board_temp_c = v; }
+        if let Ok(v) = self.add_derate_str.trim().parse::<f64>() { self.cfg.add_derating_pct = v.clamp(1.0, 100.0); }
+        self.last_res = compute_derating(&self.cfg);
+    }
+
+    fn pull_from_bank(&mut self, bank: &crate::model::CapBank) {
+        self.cfg.nominal_c_farads = bank.c_farads;
+        self.nom_c_str = format_si(bank.c_farads);
+        if bank.is_bulk {
+            self.cfg.cap_type = CapDielectric::Poly;
+            self.cfg.package = CapPackage::Bulk;
+        }
+        self.recompute();
+    }
+}
+
 pub struct PdnApp {
     params: PdnParams,
     theme_choice: ThemeChoice,
@@ -1701,13 +2171,16 @@ pub struct PdnApp {
     sim: Option<SimulationResult>,
     orig_sim: Option<SimulationResult>,
     rogue: Option<RogueWaveResult>,
+    tol: Option<ToleranceResult>,
 
     plot_bounds: PlotBounds,
     lmount_popup: LmountPopupState,
+    derating_popup: DeratingPopupState,
 
     file_rx: Option<Receiver<Option<PathBuf>>>,
-    rpt_rx: Option<Receiver<RogueWaveResult>>,
+    rpt_rx: Option<Receiver<(RogueWaveResult, Option<RogueWaveResult>)>>,
     opt_rx: Option<Receiver<OptimizationResult>>,
+    tol_rx: Option<Receiver<ToleranceResult>>,
 }
 
 impl PdnApp {
@@ -1734,15 +2207,18 @@ impl PdnApp {
             sim: None,
             orig_sim: None,
             rogue: None,
+            tol: None,
             plot_bounds: PlotBounds::default(),
             lmount_popup: LmountPopupState::default(),
+            derating_popup: DeratingPopupState::default(),
             file_rx: None,
             rpt_rx: None,
             opt_rx: None,
+            tol_rx: None,
         };
 
         app.apply_egui_theme(&cc.egui_ctx);
-        app.run_ac_sim(false);
+        app.run_ac_sim(false, true);
         app
     }
 
@@ -1803,7 +2279,7 @@ impl PdnApp {
         Ok(())
     }
 
-    fn run_ac_sim(&mut self, clear_orig: bool) {
+    fn run_ac_sim(&mut self, clear_orig: bool, clear_tol: bool) {
         if let Err(e) = self.sync_inputs_to_params() {
             self.status_msg = format!("Input Error: {}", e);
             return;
@@ -1812,6 +2288,9 @@ impl PdnApp {
         let res = solve_pdn_ac(&self.params, self.vrm_s2p.as_ref(), &freqs);
         if clear_orig {
             self.orig_sim = None;
+        }
+        if clear_tol {
+            self.tol = None;
         }
         self.rogue = None;
         self.sim = Some(res);
@@ -1834,11 +2313,12 @@ impl PdnApp {
     }
 
     fn start_rogue_waves(&mut self) {
-        if self.rpt_rx.is_some() || self.opt_rx.is_some() {
+        if self.rpt_rx.is_some() || self.opt_rx.is_some() || self.tol_rx.is_some() {
             return;
         }
-        self.run_ac_sim(false);
+        self.run_ac_sim(false, false);
         let Some(sim) = self.sim.clone() else { return };
+        let tol_sim = self.tol.as_ref().map(|t| t.contour_sim.clone());
         let di = self.params.load_step_a;
         let spec_v = self.params.spec_max_wf_volts();
 
@@ -1848,12 +2328,30 @@ impl PdnApp {
 
         std::thread::spawn(move || {
             let rw = compute_rogue_waves(&sim, di, spec_v);
-            let _ = tx.send(rw);
+            let tol_rw = tol_sim.map(|ts| compute_rogue_waves(&ts, di, spec_v));
+            let _ = tx.send((rw, tol_rw));
+        });
+    }
+
+    fn start_tolerance(&mut self) {
+        if self.rpt_rx.is_some() || self.opt_rx.is_some() || self.tol_rx.is_some() {
+            return;
+        }
+        self.run_ac_sim(false, true);
+        let params_clone = self.params.clone();
+        let s2p_clone = self.vrm_s2p.clone();
+        let (tx, rx) = mpsc::channel();
+        self.tol_rx = Some(rx);
+        self.status_msg = "Running +/-20% C & ESR tolerance analysis + rogue wave recalculation...".to_string();
+
+        std::thread::spawn(move || {
+            let res = run_tolerance_analysis(&params_clone, s2p_clone.as_ref());
+            let _ = tx.send(res);
         });
     }
 
     fn start_optimization(&mut self) {
-        if self.rpt_rx.is_some() || self.opt_rx.is_some() {
+        if self.rpt_rx.is_some() || self.opt_rx.is_some() || self.tol_rx.is_some() {
             return;
         }
         if let Err(e) = self.sync_inputs_to_params() {
@@ -1863,6 +2361,7 @@ impl PdnApp {
         let freqs = build_log_freqs();
         let pre_sim = solve_pdn_ac(&self.params, self.vrm_s2p.as_ref(), &freqs);
         self.orig_sim = Some(pre_sim);
+        self.tol = None;
 
         let params_clone = self.params.clone();
         let s2p_clone = self.vrm_s2p.clone();
@@ -1891,7 +2390,7 @@ impl PdnApp {
                             );
                             self.vrm_s2p = Some(model);
                             self.params.vrm_mode = VrmMode::SParameter2Port;
-                            self.run_ac_sim(true);
+                            self.run_ac_sim(true, true);
                         }
                         Err(e) => {
                             self.status_msg = format!("S2P Load Error: {}", e);
@@ -1902,8 +2401,11 @@ impl PdnApp {
         }
 
         if let Some(rx) = &self.rpt_rx {
-            if let Ok(rw) = rx.try_recv() {
+            if let Ok((rw, maybe_tol_rw)) = rx.try_recv() {
                 self.rpt_rx = None;
+                if let (Some(tol_res), Some(tol_rw)) = (self.tol.as_mut(), maybe_tol_rw) {
+                    tol_res.contour_rogue = tol_rw;
+                }
                 self.status_msg = format!(
                     "Rogue waves computed in {:.3}s ({} pts @ 100Hz): MTT {:.2} mV, RPT {:.2} mV.",
                     rw.rpt_elapsed_secs,
@@ -1912,6 +2414,24 @@ impl PdnApp {
                     rw.noise_rpt_v * 1e3
                 );
                 self.rogue = Some(rw);
+            }
+        }
+
+        if let Some(rx) = &self.tol_rx {
+            if let Ok(tol_res) = rx.try_recv() {
+                self.tol_rx = None;
+                if tol_res.active_bank_count == 0 {
+                    self.status_msg = "Tolerance Analysis: No active capacitor banks (Qty > 0) to vary.".to_string();
+                } else {
+                    self.status_msg = format!(
+                        "Tolerance Analysis (+/-20% C & ESR, {} curves, {:.2}s): Tol Margin {:.3} m\u{03A9}, Tol Worst RW {:.2} mV.",
+                        tol_res.num_combinations,
+                        tol_res.elapsed_secs,
+                        tol_res.contour_sim.z_margin_min_ohms * 1e3,
+                        tol_res.contour_rogue.worst_noise_v * 1e3
+                    );
+                }
+                self.tol = Some(tol_res);
             }
         }
 
@@ -1928,19 +2448,17 @@ impl PdnApp {
             }
         }
 
-        if self.rpt_rx.is_some() || self.opt_rx.is_some() || self.file_rx.is_some() {
+        if self.rpt_rx.is_some()
+            || self.opt_rx.is_some()
+            || self.tol_rx.is_some()
+            || self.file_rx.is_some()
+        {
             ctx.request_repaint_after(Duration::from_millis(50));
         }
     }
 
     fn draw_header(&self, ui: &mut egui::Ui, pal: &Palette) {
         ui.with_layout(egui::Layout::top_down(egui::Align::Max), |ui| {
-            ui.label(
-                RichText::new("PDN Analyzer v1.0")
-                    .strong()
-                    .size(16.0)
-                    .color(pal.text_main),
-            );
             ui.label(
                 RichText::new("Created by Istvan Nagy, for digital motherboard power rail frequency domain analysis")
                     .size(11.5)
@@ -2099,7 +2617,7 @@ impl PdnApp {
     }
 
     fn draw_parameters_and_controls(&mut self, ui: &mut egui::Ui, pal: &Palette) {
-        let busy = self.rpt_rx.is_some() || self.opt_rx.is_some();
+        let busy = self.rpt_rx.is_some() || self.opt_rx.is_some() || self.tol_rx.is_some();
 
         egui::Frame::group(ui.style())
             .fill(pal.bg_panel)
@@ -2196,10 +2714,13 @@ impl PdnApp {
                         self.start_browse_s2p();
                     }
                     if ui.add_enabled(!busy, egui::Button::new(RichText::new("Compute PDN Impedance").strong())).clicked() {
-                        self.run_ac_sim(true);
+                        self.run_ac_sim(true, true);
                     }
                     if ui.add_enabled(!busy, egui::Button::new(RichText::new("Compute Rogue Waves").strong())).clicked() {
                         self.start_rogue_waves();
+                    }
+                    if ui.add_enabled(!busy, egui::Button::new(RichText::new("Tolerance Analysis").strong())).clicked() {
+                        self.start_tolerance();
                     }
                     if ui.add_enabled(!busy, egui::Button::new(RichText::new("Optimize").strong())).clicked() {
                         self.start_optimization();
@@ -2207,6 +2728,11 @@ impl PdnApp {
                     if ui.button(RichText::new("Lmount Estimator").strong()).clicked() {
                         self.lmount_popup.open = true;
                         self.lmount_popup.recompute();
+                    }
+                    if ui.button(RichText::new("DC/Temp Derating").strong()).clicked() {
+                        let idx = self.derating_popup.target_bank_idx;
+                        self.derating_popup.pull_from_bank(&self.params.banks[idx]);
+                        self.derating_popup.open = true;
                     }
 
                     draw_v_divider(ui, pal.divider, 20.0);
@@ -2253,6 +2779,16 @@ impl PdnApp {
                             let pass_col = if sim.pass_z { pal.pass_color } else { pal.fail_color };
                             let pass_txt = if sim.pass_z { "PASS" } else { "FAIL" };
 
+                            row(
+                                ui,
+                                RichText::new(format!(
+                                    "Total Capacitance: {}F (Bulk: {}F | MLCC: {}F)",
+                                    format_si(sim.total_cap_farads),
+                                    format_si(sim.total_bulk_cap_farads),
+                                    format_si(sim.total_mlcc_cap_farads)
+                                ))
+                                .strong(),
+                            );
                             row(
                                 ui,
                                 RichText::new(format!(
@@ -2352,6 +2888,94 @@ impl PdnApp {
                                 row(
                                     ui,
                                     RichText::new("Click 'Compute Rogue Waves' to run MTT + upsampled linear RPT.").color(pal.text_muted),
+                                );
+                            }
+
+                            if let Some(tol_res) = &self.tol {
+                                draw_h_divider(ui, pal.divider);
+                                row(
+                                    ui,
+                                    RichText::new("TOLERANCE ANALYSIS (tolerance-contour)")
+                                        .strong()
+                                        .color(pal.curve_tol),
+                                );
+                                row(
+                                    ui,
+                                    RichText::new(format!(
+                                        "Variation: \u{00B1}20% C & ESR ({} active banks, {} corners, {:.2}s)",
+                                        tol_res.active_bank_count, tol_res.num_combinations, tol_res.elapsed_secs
+                                    ))
+                                    .color(pal.text_muted),
+                                );
+
+                                let t_sim = &tol_res.contour_sim;
+                                let t_rw = &tol_res.contour_rogue;
+                                let t_z_col = if t_sim.pass_z { pal.pass_color } else { pal.fail_color };
+                                let t_mtt_col = if t_rw.pass_mtt { pal.pass_color } else { pal.fail_color };
+                                let t_rpt_col = if t_rw.pass_rpt { pal.pass_color } else { pal.fail_color };
+                                let t_all_col = if t_rw.pass_all { pal.pass_color } else { pal.fail_color };
+
+                                row(
+                                    ui,
+                                    RichText::new(format!(
+                                        "Tol Z Margin (min): {:.4} m\u{03A9} @ {}Hz ({})",
+                                        t_sim.z_margin_min_ohms * 1e3,
+                                        format_freq_short(t_sim.z_margin_freq_hz),
+                                        if t_sim.pass_z { "PASS" } else { "FAIL" }
+                                    ))
+                                    .strong()
+                                    .color(t_z_col),
+                                );
+                                row(
+                                    ui,
+                                    RichText::new(format!(
+                                        "Tol MTT Amplitude: {:.3} mV ({})",
+                                        t_rw.noise_mtt_v * 1e3,
+                                        if t_rw.pass_mtt { "PASS" } else { "FAIL" }
+                                    ))
+                                    .strong()
+                                    .color(t_mtt_col),
+                                );
+                                if t_rw.mtt_peak_freqs_hz.is_empty() {
+                                    row(ui, RichText::new("Tol MTT Peaks (< Fmax): None").color(pal.text_muted));
+                                } else {
+                                    let pstr: Vec<String> = t_rw
+                                        .mtt_peak_freqs_hz
+                                        .iter()
+                                        .map(|&f| format!("{}Hz", format_freq_short(f)))
+                                        .collect();
+                                    row(
+                                        ui,
+                                        RichText::new(format!("Tol MTT Peaks ({}): {}", pstr.len(), pstr.join(", ")))
+                                            .color(pal.text_main),
+                                    );
+                                }
+                                row(
+                                    ui,
+                                    RichText::new(format!(
+                                        "Tol RPT (Upsampled Linear): {:.3} mV ({})",
+                                        t_rw.noise_rpt_v * 1e3,
+                                        if t_rw.pass_rpt { "PASS" } else { "FAIL" }
+                                    ))
+                                    .strong()
+                                    .color(t_rpt_col),
+                                );
+                                row(
+                                    ui,
+                                    RichText::new(format!(
+                                        "Tol Worst Rogue Wave: {:.3} mV | Flatness: {:.3}",
+                                        t_rw.worst_noise_v * 1e3,
+                                        t_sim.combined_flatness
+                                    )),
+                                );
+                                row(
+                                    ui,
+                                    RichText::new(format!(
+                                        "Tol Worst-Case Check: {}",
+                                        if t_rw.pass_all { "PASS ALL" } else { "FAIL" }
+                                    ))
+                                    .strong()
+                                    .color(t_all_col),
                                 );
                             }
 
@@ -2455,6 +3079,9 @@ impl PdnApp {
                     ui.label(RichText::new("\u{25A0} Target").color(pal.curve_target));
                     if self.orig_sim.is_some() {
                         ui.label(RichText::new("--- Original").color(pal.curve_orig));
+                    }
+                    if self.tol.is_some() {
+                        ui.label(RichText::new("\u{25A0} tolerance-contour").strong().color(pal.curve_tol));
                     }
                 });
 
@@ -2582,6 +3209,18 @@ impl PdnApp {
 
                 let cp = ui.painter().with_clip_rect(plot_rect);
 
+                if let Some(tol_res) = &self.tol {
+                    let freqs = &tol_res.contour_sim.freqs_hz;
+                    for curve in &tol_res.sample_curves {
+                        let pts: Vec<Pos2> = freqs
+                            .iter()
+                            .zip(curve.iter())
+                            .map(|(&f, &z)| Pos2::new(to_x(f.log10()), to_y(z.max(1e-12).log10())))
+                            .collect();
+                        cp.add(egui::Shape::line(pts, Stroke::new(1.0, pal.curve_tol_cloud)));
+                    }
+                }
+
                 if let Some(orig) = &self.orig_sim {
                     let pts: Vec<Pos2> = orig
                         .freqs_hz
@@ -2619,6 +3258,17 @@ impl PdnApp {
                         .collect();
                     cp.add(egui::Shape::line(pts, Stroke::new(2.4, pal.curve_pdn)));
 
+                    if let Some(tol_res) = &self.tol {
+                        let t_pts: Vec<Pos2> = tol_res
+                            .contour_sim
+                            .freqs_hz
+                            .iter()
+                            .zip(tol_res.contour_sim.z_mag.iter())
+                            .map(|(&f, &z)| Pos2::new(to_x(f.log10()), to_y(z.max(1e-12).log10())))
+                            .collect();
+                        cp.add(egui::Shape::line(t_pts, Stroke::new(2.5, pal.curve_tol)));
+                    }
+
                     if let Some(hover_pos) = response.hover_pos() {
                         if plot_rect.contains(hover_pos) {
                             let f_norm = ((hover_pos.x - plot_rect.left()) / plot_rect.width()) as f64;
@@ -2637,11 +3287,25 @@ impl PdnApp {
                                 Stroke::new(1.0, pal.text_muted),
                             );
                             cp.circle_filled(Pos2::new(sx, sy), 4.0, pal.curve_pdn);
-                            let readout = format!(
-                                "f = {}Hz   |Z| = {:.4} m\u{03A9}",
-                                format_freq_short(f_snap),
-                                z_snap * 1e3
-                            );
+
+                            let readout = if let Some(tol_res) = &self.tol {
+                                let z_tol = tol_res.contour_sim.z_mag[idx];
+                                let sy_tol = to_y(z_tol.max(1e-12).log10());
+                                cp.circle_filled(Pos2::new(sx, sy_tol), 4.0, pal.curve_tol);
+                                format!(
+                                    "f = {}Hz   |Z| = {:.4} m\u{03A9}   |Z_tol| = {:.4} m\u{03A9}",
+                                    format_freq_short(f_snap),
+                                    z_snap * 1e3,
+                                    z_tol * 1e3
+                                )
+                            } else {
+                                format!(
+                                    "f = {}Hz   |Z| = {:.4} m\u{03A9}",
+                                    format_freq_short(f_snap),
+                                    z_snap * 1e3
+                                )
+                            };
+
                             p.text(
                                 Pos2::new(plot_rect.left() + 8.0, plot_rect.top() + 12.0),
                                 egui::Align2::LEFT_CENTER,
@@ -2931,10 +3595,189 @@ impl PdnApp {
         if let Some((bank_idx, val_h)) = apply_to_bank {
             self.params.banks[bank_idx].lmount_henries = val_h;
             self.bank_strs[bank_idx].lmount = format_si(val_h);
-            self.run_ac_sim(true);
+            self.run_ac_sim(true, true);
             self.status_msg = format!(
                 "Applied estimated Lmount ({}) to {}.",
                 format_si(val_h),
+                self.params.banks[bank_idx].name
+            );
+        }
+    }
+
+    fn draw_derating_popup(&mut self, ctx: &egui::Context, pal: &Palette) {
+        if !self.derating_popup.open {
+            return;
+        }
+        let mut is_open = self.derating_popup.open;
+        let mut apply_to_bank: Option<(usize, f64)> = None;
+
+        let screen = ctx.screen_rect();
+        let max_w = (screen.width() - 32.0).max(380.0);
+        let max_h = (screen.height() - 48.0).max(340.0);
+        let def_w = 435.0_f32.min(max_w);
+        let def_h = 405.0_f32.min(max_h);
+        let def_pos = Pos2::new(
+            (screen.center().x - def_w * 0.5).max(screen.left() + 12.0),
+            (screen.center().y - def_h * 0.5).max(screen.top() + 20.0),
+        );
+
+        egui::Window::new("DC Bias & Temperature Derating")
+            .open(&mut is_open)
+            .collapsible(false)
+            .resizable(true)
+            .constrain_to(screen)
+            .default_pos(def_pos)
+            .default_size(Vec2::new(def_w, def_h))
+            .max_size(Vec2::new(max_w, max_h))
+            .show(ctx, |ui| {
+                egui::ScrollArea::both()
+                    .id_salt("derating_popup_scroll")
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
+                        let mut changed = false;
+
+                        ui.label(RichText::new("Capacitor Type & Operating Conditions").strong().color(pal.accent));
+                        draw_h_divider(ui, pal.divider);
+
+                        ui.horizontal(|ui| {
+                            ui.label("Dielectric / Type:");
+                            for dt in [
+                                CapDielectric::X5R,
+                                CapDielectric::X7R,
+                                CapDielectric::Tant,
+                                CapDielectric::Poly,
+                            ] {
+                                if ui.radio_value(&mut self.derating_popup.cfg.cap_type, dt, dt.label()).changed() {
+                                    changed = true;
+                                }
+                            }
+                        });
+
+                        ui.add_space(4.0);
+                        egui::Grid::new("derating_grid")
+                            .num_columns(2)
+                            .spacing([12.0, 5.0])
+                            .show(ui, |ui| {
+                                ui.label("Package Size:");
+                                egui::ComboBox::from_id_salt("derate_pkg_combo")
+                                    .width(120.0)
+                                    .selected_text(self.derating_popup.cfg.package.label())
+                                    .show_ui(ui, |ui| {
+                                        for pkg in [
+                                            CapPackage::S0201,
+                                            CapPackage::S0402,
+                                            CapPackage::S0603,
+                                            CapPackage::S0805,
+                                            CapPackage::S1206,
+                                            CapPackage::Bulk,
+                                        ] {
+                                            if ui.selectable_value(&mut self.derating_popup.cfg.package, pkg, pkg.label()).changed() {
+                                                changed = true;
+                                            }
+                                        }
+                                    });
+                                ui.end_row();
+
+                                ui.label("Nominal Capacitance (F):");
+                                changed |= ui.add(egui::TextEdit::singleline(&mut self.derating_popup.nom_c_str).desired_width(90.0)).changed();
+                                ui.end_row();
+
+                                ui.label("Voltage Rating [V]:");
+                                changed |= ui.add(egui::TextEdit::singleline(&mut self.derating_popup.v_rated_str).desired_width(90.0)).changed();
+                                ui.end_row();
+
+                                ui.label("Rail Voltage in Design [V]:");
+                                changed |= ui.add(egui::TextEdit::singleline(&mut self.derating_popup.v_rail_str).desired_width(90.0)).changed();
+                                ui.end_row();
+
+                                ui.label("Board Temperature [C]:");
+                                changed |= ui.add(egui::TextEdit::singleline(&mut self.derating_popup.board_temp_str).desired_width(90.0)).changed();
+                                ui.end_row();
+
+                                ui.label("Additional Voltage Derating [%]:");
+                                changed |= ui.add(egui::TextEdit::singleline(&mut self.derating_popup.add_derate_str).desired_width(90.0)).changed();
+                                ui.end_row();
+                            });
+
+                        if changed {
+                            self.derating_popup.recompute();
+                        }
+
+                        ui.add_space(6.0);
+                        let res = self.derating_popup.last_res.clone();
+                        let v_col = if res.pass_voltage { pal.pass_color } else { pal.fail_color };
+
+                        egui::Frame::group(ui.style())
+                            .fill(pal.bg_app)
+                            .stroke(Stroke::new(1.2, pal.divider))
+                            .inner_margin(8.0)
+                            .show(ui, |ui| {
+                                ui.set_width((def_w - 32.0).max(260.0));
+                                ui.label(
+                                    RichText::new(format!(
+                                        "Derated Capacitance = {}F ({:.1}% of nominal)",
+                                        format_si(res.derated_c_farads),
+                                        res.retention_pct
+                                    ))
+                                    .strong()
+                                    .size(14.5)
+                                    .color(pal.accent),
+                                );
+                                ui.label(
+                                    RichText::new(format!(
+                                        "Derated Voltage Rating = {:.2} V | Stress = {:.1}% ({})",
+                                        res.derated_v_rating,
+                                        res.stress_pct,
+                                        if res.pass_voltage { "PASS" } else { "FAIL" }
+                                    ))
+                                    .strong()
+                                    .color(v_col),
+                                );
+                                ui.label(
+                                    RichText::new(format!(
+                                        "Tmax = {:.0} C | Capsize Factor = {:.1}",
+                                        res.t2_c, res.capsize
+                                    ))
+                                    .size(11.5)
+                                    .color(pal.text_muted),
+                                );
+
+                                ui.add_space(6.0);
+                                ui.horizontal(|ui| {
+                                    ui.label("Target Bank:");
+                                    let prev_idx = self.derating_popup.target_bank_idx;
+                                    egui::ComboBox::from_id_salt("derate_bank_combo")
+                                        .width(96.0)
+                                        .selected_text(self.params.banks[self.derating_popup.target_bank_idx].name)
+                                        .show_ui(ui, |ui| {
+                                            for (idx, b) in self.params.banks.iter().enumerate() {
+                                                ui.selectable_value(&mut self.derating_popup.target_bank_idx, idx, b.name);
+                                            }
+                                        });
+                                    if self.derating_popup.target_bank_idx != prev_idx {
+                                        let b = &self.params.banks[self.derating_popup.target_bank_idx];
+                                        self.derating_popup.pull_from_bank(b);
+                                    }
+                                    if ui.button(RichText::new("Apply to Bank").strong()).clicked() {
+                                        apply_to_bank = Some((
+                                            self.derating_popup.target_bank_idx,
+                                            self.derating_popup.last_res.derated_c_farads,
+                                        ));
+                                    }
+                                });
+                            });
+                    });
+            });
+
+        self.derating_popup.open = is_open;
+
+        if let Some((bank_idx, derated_c)) = apply_to_bank {
+            self.params.banks[bank_idx].c_farads = derated_c;
+            self.bank_strs[bank_idx].c = format_si(derated_c);
+            self.run_ac_sim(true, true);
+            self.status_msg = format!(
+                "Applied derated capacitance ({}F) to {}.",
+                format_si(derated_c),
                 self.params.banks[bank_idx].name
             );
         }
@@ -2988,6 +3831,7 @@ impl eframe::App for PdnApp {
             });
 
         self.draw_lmount_popup(ctx, &pal);
+        self.draw_derating_popup(ctx, &pal);
     }
 }
 
@@ -3028,17 +3872,19 @@ fn truncate_str(s: &str, max_chars: usize) -> String {
 '@ | Set-Content -Path (Join-Path $SrcDir "ui.rs") -Encoding ASCII
 
 # -----------------------------------------------------------------------------
-# 10. src/main.rs (Maximized + Embedded pdna.ico Window Icon)
+# 12. src/main.rs (Maximized + Embedded pdna.ico Window Icon)
 # -----------------------------------------------------------------------------
 @'
 #![windows_subsystem = "windows"]
 
+mod derating;
 mod lmount;
 mod model;
 mod opt;
 mod rogue;
 mod solver;
 mod spar;
+mod tolerance;
 mod ui;
 
 use eframe::egui;
@@ -3086,7 +3932,7 @@ fn main() -> eframe::Result<()> {
 '@ | Set-Content -Path (Join-Path $SrcDir "main.rs") -Encoding ASCII
 
 # -----------------------------------------------------------------------------
-# 11. Check Cargo & Compile Release EXE
+# 13. Check Cargo & Compile Release EXE
 # -----------------------------------------------------------------------------
 if (-not (Get-Command cargo -ErrorAction SilentlyContinue)) {
     Write-Host "Rust (cargo) not found in PATH." -ForegroundColor Red
@@ -3113,3 +3959,4 @@ try {
 finally {
     Pop-Location
 }
+
