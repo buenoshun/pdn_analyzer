@@ -1,1 +1,1 @@
-Adding some example VRM S-parameter files here
+Adding some example VRM S-parameter files here. These can be loaded into PDN analyzer as model fies, instead of using RL modelling for the VRM (voltage regulator). Soem of the models were created in QUCS spice simulation, some were measured on an eval board then post processed.
