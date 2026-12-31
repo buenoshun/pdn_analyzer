@@ -7,4 +7,4 @@ This took me 2 hours with Google AI Studio Gemini. The sources are in the format
 
 Changes:
 Originally released on Dec 29, 2026 as version 1.0.
-Some fixes were applied on Dec 31, but no uprev from 1.0. The fixes were: added capacitor tolerance analysis and derating analysis, and one bug fix in the optimizer (max cap quantity limit to match ASIC power pin count).
+Some fixes were applied on Dec 30, but no uprev from 1.0. The fixes were: added capacitor tolerance analysis and derating analysis, and one bug fix in the optimizer (max cap quantity limit to match ASIC power pin count).
